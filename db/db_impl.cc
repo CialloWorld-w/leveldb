@@ -1223,6 +1223,7 @@ Status DBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
   uint64_t last_sequence = versions_->LastSequence();
   Writer* last_writer = &w;
   if (status.ok() && updates != nullptr) {  // nullptr batch is for compactions
+    // 由队首线程拼出一个大的write_batch出来
     WriteBatch* write_batch = BuildBatchGroup(&last_writer);
     WriteBatchInternal::SetSequence(write_batch, last_sequence + 1);
     last_sequence += WriteBatchInternal::Count(write_batch);
@@ -1233,8 +1234,9 @@ Status DBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
     // into mem_.
     {
       mutex_.Unlock();
+      // 写由32kb的block组成的WAL, 写到文件的缓冲区, 让系统自己决定什么时候刷盘, 刷盘之后重启Open()可以恢复数据
       status = log_->AddRecord(WriteBatchInternal::Contents(write_batch));
-      bool sync_error = false;
+      bool sync_error = false;// 记录同步错误
       if (status.ok() && options.sync) {
         status = logfile_->Sync();
         if (!status.ok()) {
@@ -1242,6 +1244,11 @@ Status DBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
         }
       }
       if (status.ok()) {
+        // 1. 写memtable, 根据整体write_batch拼好的内部rep_数据, 依次解析出序列号_tag_data
+        // 2. 根据tag类型调用MemTableInserter类的Put()和Delete()
+        // 3. 调用handler的Add()对每个操作重新编码得到entry = i_key_size+key_size拼tag(序列号左移|增还是删0/1)+val_size+val(kv都用varint32编码), 分配内存buf之后调用table_.Insert()加入跳表
+        //                                      key长度       key+序列号+操作 用于排序           val长度   val
+        // 4. 通过MemTable::KeyComparator::operator()重写比较器, 按entry中的i_key大小构建排序跳表(key-序列号-增/删), 跳表的增删改查都是logn复杂度
         status = WriteBatchInternal::InsertInto(write_batch, mem_);
       }
       mutex_.Lock();
