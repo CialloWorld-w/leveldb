@@ -211,11 +211,35 @@ Iterator* Table::NewIterator(const ReadOptions& options) const {
       &Table::BlockReader, const_cast<Table*>(this), options);
 }
 
+//当已经找到目标SST了, 要对SST内进行查找, 会调用InternalGet, handle_result是SaveValue函数, 功能是把ikey查到并且核对是usrkey
 Status Table::InternalGet(const ReadOptions& options, const Slice& k, void* arg,
                           void (*handle_result)(void*, const Slice&,
                                                 const Slice&)) {
   Status s;
+  /*
+    SST文件结构
+    +------------------+
+    |  Data Block 1    |  ← 存若干有序的 key-value
+    +------------------+
+    |  Data Block 2    |
+    +------------------+
+    |  Data Block 3    |
+    +------------------+
+    |  Index Block     |  ← 存“目录”
+    +------------------+
+    |  Footer          |  ← 存“目录的位置”
+    +------------------+
+    Data Block 1 存的键范围: "a" ~ "c"
+    Data Block 2 存的键范围: "d" ~ "g"
+    Data Block 3 存的键范围: "h" ~ "m"
+
+    那么 Index Block 会存：
+    key: "c"   → value: [offset=100, size=4096]  指向 Data Block 1
+    key: "g"   → value: [offset=4196, size=4096] 指向 Data Block 2
+    key: "m"   → value: [offset=8292, size=4096] 指向 Data Block 3
+  */
   Iterator* iiter = rep_->index_block->NewIterator(rep_->options.comparator);
+  // 初筛 看看ikey在那个>=的DataBlock中, 一定能找到一个block 但是不一定真的包含ikey
   iiter->Seek(k);
   if (iiter->Valid()) {
     Slice handle_value = iiter->value();
@@ -223,11 +247,16 @@ Status Table::InternalGet(const ReadOptions& options, const Slice& k, void* arg,
     BlockHandle handle;
     if (filter != nullptr && handle.DecodeFrom(&handle_value).ok() &&
         !filter->KeyMayMatch(handle.offset(), k)) {
+      // 用布隆过滤器一定不在这个block
       // Not found
     } else {
+      // 根据iiter索引把SST中特定的DataBlock从磁盘中读下来 构造成可搜索的Block对象, 并且返回他的迭代器
       Iterator* block_iter = BlockReader(this, options, iiter->value());
+      // 在SST内的特定DataBlock内查找ikey, 保存在block_iter迭代器内
       block_iter->Seek(k);
       if (block_iter->Valid()) {
+        // SaveValue功能是把ikey查到并且核对是usrkey, 第一个参数arg在SaveValue是&saver, 
+        // 将block_iter->key(), block_iter->value()查询到的kv结果用assign()给saver结构体
         (*handle_result)(arg, block_iter->key(), block_iter->value());
       }
       s = block_iter->status();

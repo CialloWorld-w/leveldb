@@ -277,21 +277,26 @@ static void SaveValue(void* arg, const Slice& ikey, const Slice& v) {
 static bool NewestFirst(FileMetaData* a, FileMetaData* b) {
   return a->number > b->number;
 }
-
+// 遍历 Level 0 ~ Level 6 中所有与 user_key 有重叠的 SSTable 文件，
+// 每找到一个文件就调用 func(arg, level, file)。如果 func 返回 false，立即停止遍历。
 void Version::ForEachOverlapping(Slice user_key, Slice internal_key, void* arg,
                                  bool (*func)(void*, int, FileMetaData*)) {
   const Comparator* ucmp = vset_->icmp_.user_comparator();
 
-  // Search level-0 in order from newest to oldest.
+  // 从新到旧搜索L0层 files_[i][j]代表第Li层的第j个SST, 
+  // files_[i][j]记录了这个SST的number文件编号 size大小(用于计算allowed_seeks)
+  // smallest 文件中最小ikey和largest最大ikey等其他信息
   std::vector<FileMetaData*> tmp;
   tmp.reserve(files_[0].size());
   for (uint32_t i = 0; i < files_[0].size(); i++) {
     FileMetaData* f = files_[0][i];
+    // 初筛, usrkey对应的上的所有的版本, 增/删都先筛选一道, 把这些SST放入队列
     if (ucmp->Compare(user_key, f->smallest.user_key()) >= 0 &&
         ucmp->Compare(user_key, f->largest.user_key()) <= 0) {
       tmp.push_back(f);
     }
   }
+  // 队列中每个候选SST进行查找(或者其他回调函数的)操作, 如果找到了就停止, return
   if (!tmp.empty()) {
     std::sort(tmp.begin(), tmp.end(), NewestFirst);
     for (uint32_t i = 0; i < tmp.size(); i++) {
@@ -306,13 +311,14 @@ void Version::ForEachOverlapping(Slice user_key, Slice internal_key, void* arg,
     size_t num_files = files_[level].size();
     if (num_files == 0) continue;
 
-    // Binary search to find earliest index whose largest key >= internal_key.
+    // 二分查找到>=usrkey的SST
     uint32_t index = FindFile(vset_->icmp_, files_[level], internal_key);
     if (index < num_files) {
       FileMetaData* f = files_[level][index];
       if (ucmp->Compare(user_key, f->smallest.user_key()) < 0) {
         // All of "f" is past any data for user_key
       } else {
+        // 只对这个SST进行操作
         if (!(*func)(arg, level, f)) {
           return;
         }
@@ -327,20 +333,23 @@ Status Version::Get(const ReadOptions& options, const LookupKey& k,
   stats->seek_file_level = -1;
 
   struct State {
-    Saver saver;
-    GetStats* stats;
+    Saver saver;// 记录查询的结果 成员: 查找状态state 比较起cmp 查询的key 查到的val
+    GetStats* stats;// 记录浪费的首个文件和层级的结构体
     const ReadOptions* options;
-    Slice ikey;
-    FileMetaData* last_file_read;
+    Slice ikey;// internal_key供查找
+    FileMetaData* last_file_read;// 上一次查询的文件
     int last_file_read_level;
-
+    // vset是数据版本集合, 每次compaction都会产生一个新的版本,
+    // 内部有成员指向TableCache类(但不管理生命周期), 这是一个LRU缓存保存了所有打开过的SST
+    // TableCache不参加版本管理, 只是一个数据层上的缓存层, 用table_cache_的Get()查询
+    // 每个.ldb文件就是一个SST, TableCache缓存的是.ldb文件的索引结构 布隆过滤器结构等索引不会全部加载.ldb
     VersionSet* vset;
     Status s;
     bool found;
-
+    // 对每一层级SST遍历, 每次遍历都会把上一次的state结构体内容地址传递进去, 保存上次查询状态 
     static bool Match(void* arg, int level, FileMetaData* f) {
       State* state = reinterpret_cast<State*>(arg);
-
+      // 找到b1-b2-b3...这条链上第一个没查到的节点
       if (state->stats->seek_file == nullptr &&
           state->last_file_read != nullptr) {
         // We have had more than one seek for this read.  Charge the 1st file.
@@ -350,7 +359,7 @@ Status Version::Get(const ReadOptions& options, const LookupKey& k,
 
       state->last_file_read = f;
       state->last_file_read_level = level;
-
+      // 对每个候选SST经过ldb缓存查询
       state->s = state->vset->table_cache_->Get(*state->options, f->number,
                                                 f->file_size, state->ikey,
                                                 &state->saver, SaveValue);
@@ -386,11 +395,14 @@ Status Version::Get(const ReadOptions& options, const LookupKey& k,
   state.last_file_read_level = -1;
 
   state.options = &options;
+  // ikey = user_key + (sequence_number << 8 | type), 用来排序找序列号最大的
+  // sst内部按照字母序排key+序列号降序+seek>val>del降序排序type, 每次查找查>=ikey的第一个key
   state.ikey = k.internal_key();
   state.vset = vset_;
 
   state.saver.state = kNotFound;
   state.saver.ucmp = vset_->icmp_.user_comparator();
+  // 如果查询的ikey比sst所有的ikey都要大, 查到>=的key则是下一个key, 比如查a得到的结果是b, 因此要和usrkey比较一次
   state.saver.user_key = k.user_key();
   state.saver.value = value;
 

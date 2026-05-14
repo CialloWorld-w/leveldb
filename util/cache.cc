@@ -249,7 +249,7 @@ void LRUCache::LRU_Append(LRUHandle* list, LRUHandle* e) {
   e->prev->next = e;
   e->next->prev = e;
 }
-
+// Lookup Ref Unref等缓存的每个操作都加了锁
 Cache::Handle* LRUCache::Lookup(const Slice& key, uint32_t hash) {
   MutexLock l(&mutex_);
   LRUHandle* e = table_.Lookup(key, hash);

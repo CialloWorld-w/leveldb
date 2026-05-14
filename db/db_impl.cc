@@ -1121,7 +1121,7 @@ int64_t DBImpl::TEST_MaxNextLevelOverlappingBytes() {
 Status DBImpl::Get(const ReadOptions& options, const Slice& key,
                    std::string* value) {
   Status s;
-  MutexLock l(&mutex_);
+  MutexLock l(&mutex_);// RAII锁
   SequenceNumber snapshot;
   if (options.snapshot != nullptr) {
     snapshot =
@@ -1132,6 +1132,7 @@ Status DBImpl::Get(const ReadOptions& options, const Slice& key,
 
   MemTable* mem = mem_;
   MemTable* imm = imm_;
+  // sstable/memtable/immemtable拍快照 增加引用计数(每调一次Ref(), 内部引用计数i++)
   Version* current = versions_->current();
   mem->Ref();
   if (imm != nullptr) imm->Ref();
