@@ -669,14 +669,22 @@ void DBImpl::MaybeScheduleCompaction() {
   mutex_.AssertHeld();
   if (background_compaction_scheduled_) {
     // Already scheduled
+    // 已经有一个后台compaction任务还没结束, 不压缩
   } else if (shutting_down_.load(std::memory_order_acquire)) {
     // DB is being deleted; no more background compactions
+    // 数据库正在关闭, 不压缩
   } else if (!bg_error_.ok()) {
     // Already got an error; no more changes
+    // 后台任务发生过错误, 不压缩, 避免继续损坏数据
   } else if (imm_ == nullptr && manual_compaction_ == nullptr &&
              !versions_->NeedsCompaction()) {
     // No work to be done
+    // 没事可做, 不压缩
   } else {
+    // 能压缩的条件
+    // 1. imm_ != nullptr	有不可变的 memtable 等待被 flush 到 Level-0。
+    // 2. manual_compaction_ != nullptr	用户手动触发的 compaction 请求。
+    // 3. versions_->NeedsCompaction()	经过前面的seek_file_判断浪费, allowed_compaction<=0, 需要 compaction
     background_compaction_scheduled_ = true;
     env_->Schedule(&DBImpl::BGWork, this);
   }
@@ -687,6 +695,7 @@ void DBImpl::BGWork(void* db) {
 }
 
 void DBImpl::BackgroundCall() {
+  // 保证只有一个后台线程正在工作, 上锁
   MutexLock l(&mutex_);
   assert(background_compaction_scheduled_);
   if (shutting_down_.load(std::memory_order_acquire)) {
@@ -694,6 +703,7 @@ void DBImpl::BackgroundCall() {
   } else if (!bg_error_.ok()) {
     // No more background work after a background error.
   } else {
+    // 执行compaction
     BackgroundCompaction();
   }
 
@@ -718,6 +728,7 @@ void DBImpl::BackgroundCompaction() {
   InternalKey manual_end;
   if (is_manual) {
     ManualCompaction* m = manual_compaction_;
+    // 手动根据指定的level begin end进行压缩
     c = versions_->CompactRange(m->level, m->begin, m->end);
     m->done = (c == nullptr);
     if (c != nullptr) {
@@ -729,6 +740,8 @@ void DBImpl::BackgroundCompaction() {
         (m->end ? m->end->DebugString().c_str() : "(end)"),
         (m->done ? "(end)" : manual_end.DebugString().c_str()));
   } else {
+    // 构造合并的上下层SST文件索引进inputs_[0]和inputs_[1],
+    //  在不增加下层文件数目的前提下尽量扩展inputs_[0].size()
     c = versions_->PickCompaction();
   }
 
@@ -737,6 +750,7 @@ void DBImpl::BackgroundCompaction() {
     // Nothing to do
   } else if (!is_manual && c->IsTrivialMove()) {
     // Move file to next level
+    // 无重叠下层文件，无归并, 直接移动到下一层
     assert(c->num_input_files(0) == 1);
     FileMetaData* f = c->input(0, 0);
     c->edit()->RemoveFile(c->level(), f->number);
@@ -752,6 +766,7 @@ void DBImpl::BackgroundCompaction() {
         static_cast<unsigned long long>(f->file_size),
         status.ToString().c_str(), versions_->LevelSummary(&tmp));
   } else {
+    // CompactionState包含压缩内容compaction, 最小无人引用则可丢弃的序列号smallest_snapshot,以及输出文件源信息等组成
     CompactionState* compact = new CompactionState(c);
     status = DoCompactionWork(compact);
     if (!status.ok()) {
@@ -913,6 +928,7 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
     compact->smallest_snapshot = snapshots_.oldest()->sequence_number();
   }
 
+  // 构建一个多路归并迭代器, 把inputs_[0], inputs_[1]归并成有序队列
   Iterator* input = versions_->MakeInputIterator(compact->compaction);
 
   // Release mutex while we're actually doing the compaction work
@@ -921,11 +937,15 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
   input->SeekToFirst();
   Status status;
   ParsedInternalKey ikey;
+  // 追踪当前正在处理的key, 当迭代器input到下一个新的usrkey的时候充值
   std::string current_user_key;
   bool has_current_user_key = false;
+  // 记录同一个key上次处理的较新的序列号, SST内按照序列号从大到小排列, 从新到旧 
   SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
+  // input->Valid()用迭代器遍历每一个上下层SST
   while (input->Valid() && !shutting_down_.load(std::memory_order_acquire)) {
     // Prioritize immutable compaction work
+    // 如果有imm, 先加锁压缩imm, 不能让compaction长时间卡住imm
     if (has_imm_.load(std::memory_order_relaxed)) {
       const uint64_t imm_start = env_->NowMicros();
       mutex_.Lock();
@@ -938,6 +958,8 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
       imm_micros += (env_->NowMicros() - imm_start);
     }
 
+    // 与祖父层（level+2）重叠的数据量超过阈值时返回 true, 
+    // 未来这个输出文件再往下压缩时，就要和这些祖父文件做归并，IO 成本极高, 因此提前结束
     Slice key = input->key();
     if (compact->compaction->ShouldStopBefore(key) &&
         compact->builder != nullptr) {
@@ -948,28 +970,44 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
     }
 
     // Handle key/value, add to state, etc.
+
     bool drop = false;
     if (!ParseInternalKey(key, &ikey)) {
+      // 错误键, key无法转换成ikey, 
       // Do not hide error keys
       current_user_key.clear();
       has_current_user_key = false;
       last_sequence_for_key = kMaxSequenceNumber;
     } else {
+      // 可以转换, 进行归并, 对ikey进行比较
       if (!has_current_user_key ||
           user_comparator()->Compare(ikey.user_key, Slice(current_user_key)) !=
               0) {
         // First occurrence of this user key
+        // 设置current_user_key和last_sequence_for_key为最大
         current_user_key.assign(ikey.user_key.data(), ikey.user_key.size());
         has_current_user_key = true;
         last_sequence_for_key = kMaxSequenceNumber;
       }
 
+      // 由于归并迭代器是把两侧SST按照tongyigekey从新到旧迭代, 
+      // 如果已经迭代到上一次(不论是kv还是del)的序列号<="全局最小"版本号了, 说明更旧的已经没意义了, 可以丢弃
+      // 对于同一个快照，只会读到序列号≤快照的最新版本，旧版本对任何快照都无意义。
       if (last_sequence_for_key <= compact->smallest_snapshot) {
         // Hidden by an newer entry for same user key
         drop = true;  // (A)
-      } else if (ikey.type == kTypeDeletion &&
-                 ikey.sequence <= compact->smallest_snapshot &&
+      } //走到elseif说明上一个ikey比最老快照要新, 因此需要给最老快照版本保存一个能看得到的值
+      // 所以需要判断当前这个ikey是否要丢弃还是保留✅   |   ✅(上一个)|   ✅   ❌❌后面的都不要了
+      //                                                    最老快照
+      // 👇如果这个del已经比最老快照还要老了说明把del删掉并且把后面的所有key都可以不要了✅   |   del(当前)❌❌
+      //                                                                       最老快照
+      // 所以把del标记为drop, 再把last_sequence_for_key更新为del的序列号, 下次再进入if剩下key都会标记drop
+      // 但是一次compaction只是兼顾了Ln与Ln+1, 把新文件写入Ln+1, 删掉del之前要判断Ln+2之后的是否也有这个key, 否则最老快照会读到Ln+2之后的key 
+      // 因此需要compact->compaction->IsBaseLevelForKey(ikey.user_key)这个函数保证L+2以上每一层都没有这个key
+      else if (ikey.type == kTypeDeletion &&// 这一次是删除类型的key
+                 ikey.sequence <= compact->smallest_snapshot &&// 所有快照都不可见
                  compact->compaction->IsBaseLevelForKey(ikey.user_key)) {
+                  // 就算del的下一层有key, 把del删掉之后
         // For this user key:
         // (1) there is no data in higher levels
         // (2) data in lower levels will have larger sequence numbers
@@ -980,6 +1018,7 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
         drop = true;
       }
 
+      // 更新同一个key的序列号, 按理说应该变小(归并迭代器有顺序)
       last_sequence_for_key = ikey.sequence;
     }
 #if 0
@@ -992,6 +1031,7 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
         (int)last_sequence_for_key, (int)compact->smallest_snapshot);
 #endif
 
+      // 写一个新的.ldb文件
     if (!drop) {
       // Open output file if necessary
       if (compact->builder == nullptr) {
@@ -1016,6 +1056,7 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
       }
     }
 
+    // 迭代器往下走一步
     input->Next();
   }
 
@@ -1139,10 +1180,12 @@ Status DBImpl::Get(const ReadOptions& options, const Slice& key,
   current->Ref();
 
   bool have_stat_update = false;
+  // 浪费节点被记录在stats内
   Version::GetStats stats;
 
   // Unlock while reading from files and memtables
   {
+    //查key的时候可以解锁
     mutex_.Unlock();
     // First look in the memtable, then in the immutable memtable (if any).
     LookupKey lkey(key, snapshot);
@@ -1152,11 +1195,14 @@ Status DBImpl::Get(const ReadOptions& options, const Slice& key,
       // Done
     } else {
       s = current->Get(options, lkey, value, &stats);
+      // 都要查硬盘文件了, 说明mem imm都查不到, 因此要逻辑上触发压缩
       have_stat_update = true;
     }
+    // 查完key上锁, 因为要涉及到共享资源Ln的读写
     mutex_.Lock();
   }
 
+  // 是否触发压缩? 如果是直接从mem/imm上查到的, 直接不压缩, 由have_stat_update一票否决
   if (have_stat_update && current->UpdateStats(stats)) {
     MaybeScheduleCompaction();
   }

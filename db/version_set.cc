@@ -283,7 +283,7 @@ void Version::ForEachOverlapping(Slice user_key, Slice internal_key, void* arg,
                                  bool (*func)(void*, int, FileMetaData*)) {
   const Comparator* ucmp = vset_->icmp_.user_comparator();
 
-  // 从新到旧搜索L0层 files_[i][j]代表第Li层的第j个SST, 
+  // 从新到旧查L0层 files_[i][j]代表第Li层的第j个SST, 
   // files_[i][j]记录了这个SST的number文件编号 size大小(用于计算allowed_seeks)
   // smallest 文件中最小ikey和largest最大ikey等其他信息
   std::vector<FileMetaData*> tmp;
@@ -305,7 +305,7 @@ void Version::ForEachOverlapping(Slice user_key, Slice internal_key, void* arg,
       }
     }
   }
-
+  // 查L1+的SST, 对L1+层的每一层都要查SST, 进行Match匹配
   // Search other levels.
   for (int level = 1; level < config::kNumLevels; level++) {
     size_t num_files = files_[level].size();
@@ -318,7 +318,7 @@ void Version::ForEachOverlapping(Slice user_key, Slice internal_key, void* arg,
       if (ucmp->Compare(user_key, f->smallest.user_key()) < 0) {
         // All of "f" is past any data for user_key
       } else {
-        // 只对这个SST进行操作
+        // 只对这个SST进行操作, 在SST内部进行下一步Match(), 如果最查到了, 就直接停止不会触发压缩(层级越大, 内容越旧)
         if (!(*func)(arg, level, f)) {
           return;
         }
@@ -359,7 +359,7 @@ Status Version::Get(const ReadOptions& options, const LookupKey& k,
 
       state->last_file_read = f;
       state->last_file_read_level = level;
-      // 对每个候选SST经过ldb缓存查询
+      // 对每个候选SST经过ldb缓存查询, table_cache_是一个LRU缓存
       state->s = state->vset->table_cache_->Get(*state->options, f->number,
                                                 f->file_size, state->ikey,
                                                 &state->saver, SaveValue);
@@ -411,6 +411,7 @@ Status Version::Get(const ReadOptions& options, const LookupKey& k,
   return state.found ? state.s : Status::NotFound(Slice());
 }
 
+// 找到需要更新的浪费文件, 讲起内部allowd_seeks--, 如果已经<=0了, 返回true表示需要compaction
 bool Version::UpdateStats(const GetStats& stats) {
   FileMetaData* f = stats.seek_file;
   if (f != nullptr) {
@@ -1269,18 +1270,23 @@ Compaction* VersionSet::PickCompaction() {
   // the compactions triggered by seeks.
   const bool size_compaction = (current_->compaction_score_ >= 1);
   const bool seek_compaction = (current_->file_to_compact_ != nullptr);
-  if (size_compaction) {
+  if (size_compaction) {// 因为某层文件满了而压缩(这一层全要压缩)
     level = current_->compaction_level_;
     assert(level >= 0);
     assert(level + 1 < config::kNumLevels);
     c = new Compaction(options_, level);
 
     // Pick the first file that comes after compact_pointer_[level]
+    // compact_pointer_ 是一个长度为 config::kNumLevels 的字符串数组。
+    // 每个元素保存了对应 level 上一次 compaction 结束时 输出文件的最大 key
+    // 为了避免每次都从同一个Ln层头部开始压缩, 这导致后续文件都没办法压缩
     for (size_t i = 0; i < current_->files_[level].size(); i++) {
       FileMetaData* f = current_->files_[level][i];
       if (compact_pointer_[level].empty() ||
           icmp_.Compare(f->largest.Encode(), compact_pointer_[level]) > 0) {
         c->inputs_[0].push_back(f);
+        // 只选用比上次没压缩完的key大的一组SST压缩, 选好SST进入队列就break
+        // 如果全员压缩了, 本次压缩时间过长, 同时也会导致下一层容量增加进而导致压缩
         break;
       }
     }
@@ -1288,7 +1294,7 @@ Compaction* VersionSet::PickCompaction() {
       // Wrap-around to the beginning of the key space
       c->inputs_[0].push_back(current_->files_[level][0]);
     }
-  } else if (seek_compaction) {
+  } else if (seek_compaction) {// 如果因为Match()产生了seekfile而触发压缩, 则会直接压缩Ln层的seekfile
     level = current_->file_to_compact_level_;
     c = new Compaction(options_, level);
     c->inputs_[0].push_back(current_->file_to_compact_);
@@ -1300,6 +1306,7 @@ Compaction* VersionSet::PickCompaction() {
   c->input_version_->Ref();
 
   // Files in level 0 may overlap each other, so pick up all overlapping ones
+  // 如果是L0层需要压缩, 则压缩与初始文件key范围重叠的所有文件, 因为L0的SST可能范围重叠
   if (level == 0) {
     InternalKey smallest, largest;
     GetRange(c->inputs_[0], &smallest, &largest);
@@ -1310,6 +1317,7 @@ Compaction* VersionSet::PickCompaction() {
     assert(!c->inputs_[0].empty());
   }
 
+  // 跨层确定下一层输入, 重要策略, 减小compaction次数
   SetupOtherInputs(c);
 
   return c;
@@ -1398,19 +1406,30 @@ void VersionSet::SetupOtherInputs(Compaction* c) {
   const int level = c->level();
   InternalKey smallest, largest;
 
+  // 对本层选好的SST压缩文件增加边界文件, 
+  // 比如一个key(只是版本不同)横跨了两个SST文件, 如果只压缩SST1, 
+  // 下一次查询由于从低层查查到高层, 会在低层查到旧版本的key
+  // 因此，必须确保具有相同 user_key 边界、且键区间连续的文件一起被压缩
+  // 这是一个递归查找, 直到往后找到没有同一个key横跨两个SST位置
   AddBoundaryInputs(icmp_, current_->files_[level], &c->inputs_[0]);
   GetRange(c->inputs_[0], &smallest, &largest);
 
+  // 根据待压缩的inputs_[0]找到下一层需要和他合并的全部SST放进inputs_[1]
+  // 压缩的本质是合并 level 和 level+1 的重叠数据
   current_->GetOverlappingInputs(level + 1, &smallest, &largest,
                                  &c->inputs_[1]);
   AddBoundaryInputs(icmp_, current_->files_[level + 1], &c->inputs_[1]);
 
+  // 尝试扩展, 尽量在下一层SST文件数量不增加的前提之下, 将本层尽可能多的SST压缩
   // Get entire range covered by compaction
   InternalKey all_start, all_limit;
+  // 获取compaction的总范围, 由本层和下层决定
   GetRange2(c->inputs_[0], c->inputs_[1], &all_start, &all_limit);
 
   // See if we can grow the number of inputs in "level" without
   // changing the number of "level+1" files we pick up.
+  // 总体逻辑是把上层扩展到上下层加起来左右最大边界, 并且插入新边界, 然后去计算下层在扩展上层之后, SST有没有增加
+  // 如果没有增加, 说明可以容纳更多上层的SST一起进行compaction
   if (!c->inputs_[1].empty()) {
     std::vector<FileMetaData*> expanded0;
     current_->GetOverlappingInputs(level, &all_start, &all_limit, &expanded0);
