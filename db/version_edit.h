@@ -15,6 +15,7 @@ namespace leveldb {
 
 class VersionSet;
 
+// 管理单个SST文件的元数据 多个Version可以指向同一个FileMetaData对象, 增加refs引用计数
 struct FileMetaData {
   FileMetaData() : refs(0), allowed_seeks(1 << 30), file_size(0) {}
 
@@ -26,6 +27,13 @@ struct FileMetaData {
   InternalKey largest;   // Largest internal key served by table
 };
 
+// 版本变更增量记录, 记录上一个Version到当前Version的差异
+/*
+每次 compaction 完成后，生成一个 VersionEdit，调用 LogAndApply。
+1. LogAndApply 基于当前 Version + edit 构建一个新的 Version。
+2. 将新 Version追加到链表尾部，成为新的 current_。
+3. 将 edit 序列化写入 MANIFEST。
+*/
 class VersionEdit {
  public:
   VersionEdit() { Clear(); }
@@ -96,8 +104,11 @@ class VersionEdit {
   bool has_next_file_number_;
   bool has_last_sequence_;
 
+  // 每层compaction之后最大的key
   std::vector<std::pair<int, InternalKey>> compact_pointers_;
+  // 删除的文件
   DeletedFileSet deleted_files_;
+  // 新增的文件
   std::vector<std::pair<int, FileMetaData>> new_files_;
 };
 

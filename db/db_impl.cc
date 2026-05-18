@@ -295,6 +295,7 @@ Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
   // Ignore error from CreateDir since the creation of the DB is
   // committed only when the descriptor is created, and this directory
   // may already exist from a previous failed creation attempt.
+  // 创建数据库目录
   env_->CreateDir(dbname_);
   assert(db_lock_ == nullptr);
   Status s = env_->LockFile(LockFileName(dbname_), &db_lock_);
@@ -302,10 +303,14 @@ Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
     return s;
   }
 
+  // open的时候需要看看这个dbname_是否已经被创建过, 如果没创建则通过NewDB()在磁盘上创建文件👇
   if (!env_->FileExists(CurrentFileName(dbname_))) {
     if (options_.create_if_missing) {
       Log(options_.info_log, "Creating DB %s since it was missing.",
           dbname_.c_str());
+    // CURRENT(指向MANIFEST) 
+    // MANIFEST(存着一条VersionEdit, 描述comparator、log_number=0, next_file_number=2、last_sequence=0)
+    // LevelDB 的所有持久化状态都存储在 MANIFEST 中
       s = NewDB();
       if (!s.ok()) {
         return s;
@@ -321,6 +326,14 @@ Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
     }
   }
 
+  /*
+  0. 如果👆是第一次NewDB()则CURRENT和MANIFEST都是空的, Recover()的功能是重新设置一个VersionSet, 编号从头开始(WAL从3开始, 原因略)
+     如果并不是第一次, CURRENT则已经指向了一个MANIFEST, 就是则打开对应的记录, 重建Version和VersionSet
+  1. 打开CURRENT文件, 里面就写着当前MANIFEST文件名
+  2. 打开MANIFEST文件, 重建Version VersionSet
+  3. current指向Version
+  4. 根据传进来的save_manifest决定是否该写MANIFEST?是因为WAL加进去可能导致需要刷新吗
+  */
   s = versions_->Recover(save_manifest);
   if (!s.ok()) {
     return s;
@@ -334,6 +347,7 @@ Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
   // Note that PrevLogNumber() is no longer used, but we pay
   // attention to it in case we are recovering a database
   // produced by an older version of leveldb.
+  // 重放比LANIFEST记录的log_number还要新的日志文件(写了WAL但是还没有落盘的日志)
   const uint64_t min_log = versions_->LogNumber();
   const uint64_t prev_log = versions_->PrevLogNumber();
   std::vector<std::string> filenames;
@@ -363,6 +377,7 @@ Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
   // Recover in the order in which the logs were generated
   std::sort(logs.begin(), logs.end());
   for (size_t i = 0; i < logs.size(); i++) {
+    //?没看
     s = RecoverLogFile(logs[i], (i == logs.size() - 1), save_manifest, edit,
                        &max_sequence);
     if (!s.ok()) {
@@ -756,6 +771,7 @@ void DBImpl::BackgroundCompaction() {
     c->edit()->RemoveFile(c->level(), f->number);
     c->edit()->AddFile(c->level() + 1, f->number, f->file_size, f->smallest,
                        f->largest);
+    // LogAndApply管理着当compaction发生的时候, 写入MANIFEST, 并且删掉没用的SST  
     status = versions_->LogAndApply(c->edit(), &mutex_);
     if (!status.ok()) {
       RecordBackgroundError(status);
@@ -1009,6 +1025,7 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
                  compact->compaction->IsBaseLevelForKey(ikey.user_key)) {
                   // 就算del的下一层有key, 把del删掉之后
         // For this user key:
+
         // (1) there is no data in higher levels
         // (2) data in lower levels will have larger sequence numbers
         // (3) data in layers that are being compacted here and have
@@ -1554,17 +1571,51 @@ Status DB::Delete(const WriteOptions& opt, const Slice& key) {
 
 DB::~DB() = default;
 
+// 从持久化的MANIFEST+WAL中恢复一个可运行的内存状态: Version+Mentable+log_
+// MANIFEST中以完整Version+一系列VersionSet组成, 由CURRENT记录最新的MANIFEST文件
+// 一定条件下会重启一个新的MANIFEST 
+// checkpoint:在写MANIFEST的时候会调用LogAndApply, 如果内容过多则会创建新的, 并且调用WriteSnapshot写入当前全部文件快照, 再追加新的edit
+// 旧 MANIFEST 文件将被删除。
+/*
+MANIFEST如下
+record 1:  [Snapshot]
+  comparator: "leveldb.BytewiseComparator"
+  log_number: 0, prev_log_number: 0, next_file: 2, last_sequence: 0
+  （无文件）
+
+record 2:  [Delta]
+  log_number: 12, next_file: 14, last_sequence: 500
+  AddFile(level=0, number=13, size=2MB, smallest=..., largest=...)
+
+record 3:  [Delta]
+  log_number: 12, next_file: 15, last_sequence: 1000
+  AddFile(level=0, number=14, size=2MB, ...)
+
+record 4:  [Delta]
+  next_file: 16, last_sequence: 1000
+  RemoveFile(level=0, number=13)
+  RemoveFile(level=1, number=xxx)
+  AddFile(level=1, number=15, size=5MB, ...)
+  CompactPointer(level=0, key=...)
+  👆是Size compaction（某层总大小/文件数达到阈值）的记录, 
+  即使崩溃重启，下一次 compaction 也能从这个位置之后选择文件，避免总是从头压缩同一个键范围。
+    而因为Seek compaction产生的SST变化会以Ln层增删SST记录
+*/
 Status DB::Open(const Options& options, const std::string& dbname, DB** dbptr) {
   *dbptr = nullptr;
 
+  // db刚被创建的时候 imm_ mem_ log_都为空 需要Recover()内存表和WAL
   DBImpl* impl = new DBImpl(options, dbname);
   impl->mutex_.Lock();
+  // 收集恢复过程用产生的新文件
   VersionEdit edit;
   // Recover handles create_if_missing, error_if_exists
+  // 如果有新的文件产生 是否需要写入MANIFEST
   bool save_manifest = false;
   Status s = impl->Recover(&edit, &save_manifest);
   if (s.ok() && impl->mem_ == nullptr) {
     // Create new log and a corresponding memtable.
+    // 创建新的WAL和mem_
     uint64_t new_log_number = impl->versions_->NewFileNumber();
     WritableFile* lfile;
     s = options.env->NewWritableFile(LogFileName(dbname, new_log_number),

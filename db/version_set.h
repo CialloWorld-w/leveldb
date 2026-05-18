@@ -57,6 +57,7 @@ bool SomeFileOverlapsRange(const InternalKeyComparator& icmp,
                            const Slice* smallest_user_key,
                            const Slice* largest_user_key);
 
+// 某一时刻的数据库快找
 class Version {
  public:
   struct GetStats {
@@ -146,11 +147,14 @@ class Version {
                           bool (*func)(void*, int, FileMetaData*));
 
   VersionSet* vset_;  // VersionSet to which this Version belongs
+  // Version呈双向循环链表
   Version* next_;     // Next version in linked list
   Version* prev_;     // Previous version in linked list
+  // 使用这个Version, 会增加引用计数, 否则释放自己, 同时Version释放没有被任何Version引用files_[]中的FileDataMeta
   int refs_;          // Number of live refs to this version
 
   // List of files per level
+  // iles_[level] 存储该层所有 SST 文件的 FileMetaData*
   std::vector<FileMetaData*> files_[config::kNumLevels];
 
   // Next file to compact based on seek stats.
@@ -164,6 +168,25 @@ class Version {
   int compaction_level_;
 };
 
+// 全局版本管理器
+/*
+VersionSet (全局唯一)
+  |
+  +-- dummy_versions_ (链表头)
+  |     |
+  |     +-- Version1 (old) -- Version2 -- Version3 (current_)
+  |
+  +-- compact_pointer_[0..6]
+  +-- descriptor_log_ (MANIFEST writer)
+  +-- log_number_ / prev_log_number_ / etc.
+
+每个 Version 持有:
+  files_[level] (vector<FileMetaData*>)
+  compaction_score_ / compaction_level_ / file_to_compact_
+
+VersionEdit 用于 LogAndApply:
+  - 描述 new_files_ / deleted_files_ / compact_pointers_ ...
+*/
 class VersionSet {
  public:
   VersionSet(const std::string& dbname, const Options* options,
@@ -305,13 +328,17 @@ class VersionSet {
   uint64_t prev_log_number_;  // 0 or backing store for memtable being compacted
 
   // Opened lazily
+  // 打开MANIFEST文件并且追加记录
   WritableFile* descriptor_file_;
   log::Writer* descriptor_log_;
+  // 双向链表占位
   Version dummy_versions_;  // Head of circular doubly-linked list of versions.
+  // 指向最新version
   Version* current_;        // == dummy_versions_.prev_
 
   // Per-level key at which the next compaction at that level should start.
   // Either an empty string, or a valid InternalKey.
+  //该层上次 compaction 完成时的最大 key，下一次 compaction 从此 key 之后开始选择文件 
   std::string compact_pointer_[config::kNumLevels];
 };
 

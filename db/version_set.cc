@@ -786,7 +786,7 @@ void VersionSet::AppendVersion(Version* v) {
   v->prev_->next_ = v;
   v->next_->prev_ = v;
 }
-
+// 在完成compaction之后写入MANIFEST一个VersionEdit同时创建一个新的Version(每一次内容变化 都要创建新Version)
 Status VersionSet::LogAndApply(VersionEdit* edit, port::Mutex* mu) {
   if (edit->has_log_number_) {
     assert(edit->log_number_ >= log_number_);
@@ -880,7 +880,7 @@ Status VersionSet::Recover(bool* save_manifest) {
   };
 
   // Read "CURRENT" file, which contains a pointer to the current manifest file
-  std::string current;
+  std::string current;// current是MANIFEST的代号
   Status s = ReadFileToString(env_, CurrentFileName(dbname_), &current);
   if (!s.ok()) {
     return s;
@@ -909,7 +909,7 @@ Status VersionSet::Recover(bool* save_manifest) {
   uint64_t last_sequence = 0;
   uint64_t log_number = 0;
   uint64_t prev_log_number = 0;
-  Builder builder(this, current_);
+  Builder builder(this, current_);// current_指向目前最新的Version, 也就是空
   int read_records = 0;
 
   {
@@ -919,6 +919,7 @@ Status VersionSet::Recover(bool* save_manifest) {
                        0 /*initial_offset*/);
     Slice record;
     std::string scratch;
+    // 通过Reader类逐条读取CURRENT所指向的MANIFEST中的VersionEdit, 从0恢复完
     while (reader.ReadRecord(&record, &scratch) && s.ok()) {
       ++read_records;
       VersionEdit edit;
@@ -978,15 +979,18 @@ Status VersionSet::Recover(bool* save_manifest) {
   }
 
   if (s.ok()) {
+    // Builder根据NewdB()中往MANIFEST中加的一条用于初始化的VersionEdit去初始化
+    // 全局计数器VersionSet（文件编号、序列号等），让系统知道从哪开始
     Version* v = new Version(this);
     builder.SaveTo(v);
     // Install recovered version
     Finalize(v);
     AppendVersion(v);
+    // 
     manifest_file_number_ = next_file;
-    next_file_number_ = next_file + 1;
-    last_sequence_ = last_sequence;
-    log_number_ = log_number;
+    next_file_number_ = next_file + 1;// 下一个可用的文件编号, 新建库的时候MANIFEST是1 VersionEdit是2 再往后的WAL和SST为3+
+    last_sequence_ = last_sequence;// 系统中已分配过的最大序列号, 初始位0
+    log_number_ = log_number;// 当前有效的WAL编号=0, 还没有WAL
     prev_log_number_ = prev_log_number;
 
     // See if we can reuse the existing MANIFEST file.
