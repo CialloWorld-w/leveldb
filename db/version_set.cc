@@ -880,6 +880,7 @@ Status VersionSet::Recover(bool* save_manifest) {
   };
 
   // Read "CURRENT" file, which contains a pointer to the current manifest file
+  // current就是当前最新的MANIFEST文件
   std::string current;
   Status s = ReadFileToString(env_, CurrentFileName(dbname_), &current);
   if (!s.ok()) {
@@ -890,7 +891,7 @@ Status VersionSet::Recover(bool* save_manifest) {
   }
   current.resize(current.size() - 1);
 
-  std::string dscname = dbname_ + "/" + current;
+  std::string dscname = dbname_ + "/" + current;// 组织MANIFEST文件名
   SequentialFile* file;
   s = env_->NewSequentialFile(dscname, &file);
   if (!s.ok()) {
@@ -909,6 +910,7 @@ Status VersionSet::Recover(bool* save_manifest) {
   uint64_t last_sequence = 0;
   uint64_t log_number = 0;
   uint64_t prev_log_number = 0;
+  // Build是用于构建Version的类, 根据快照和edit重建Version描述了所有已持久化的 SST 文件。
   Builder builder(this, current_);
   int read_records = 0;
 
@@ -919,6 +921,7 @@ Status VersionSet::Recover(bool* save_manifest) {
                        0 /*initial_offset*/);
     Slice record;
     std::string scratch;
+    // 调用Reader类一行行读取MANIFEST的Version快照+VersionEdit增量, 用于恢复Version, 但是暂时还没有管WAL重放
     while (reader.ReadRecord(&record, &scratch) && s.ok()) {
       ++read_records;
       VersionEdit edit;
@@ -933,6 +936,7 @@ Status VersionSet::Recover(bool* save_manifest) {
       }
 
       if (s.ok()) {
+        // 构建Version, 同时处理了VersionSet内部状态的变更
         builder.Apply(&edit);
       }
 

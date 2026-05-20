@@ -1,0 +1,25 @@
+[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = false
+	logallrefupdates = true
+[submodule]
+	active = .
+[remote "origin"]
+	url = https://github.com/google/leveldb.git
+	fetch = +refs/heads/*:refs/remotes/origin/*
+[branch "main"]
+	remote = origin
+	merge = refs/heads/main
+	vscode-merge-base = origin/main
+[submodule "third_party/benchmark"]
+	url = https://github.com/google/benchmark
+[submodule "third_party/googletest"]
+	url = https://github.com/google/googletest.git
+[remote "myfork"]
+	url = https://github.com/CialloWorld-w/leveldb.git
+	fetch = +refs/heads/*:refs/remotes/myfork/*
+[branch "learn-leveldb"]
+	vscode-merge-base = origin/main
+	remote = myfork
+	merge = refs/heads/learn-leveldb

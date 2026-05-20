@@ -181,11 +181,33 @@ DBImpl::~DBImpl() {
 Status DBImpl::NewDB() {
   VersionEdit new_db;
   new_db.SetComparatorName(user_comparator()->Name());
-  new_db.SetLogNumber(0);
-  new_db.SetNextFile(2);
-  new_db.SetLastSequence(0);
+  new_db.SetLogNumber(0);// WAL编号0
+  new_db.SetNextFile(2);// MANIFEST文件是1, 所以从2开始
+  new_db.SetLastSequence(0);// 操作序列号从0开始
 
-  const std::string manifest = DescriptorFileName(dbname_, 1);
+  const std::string manifest = DescriptorFileName(dbname_, 1);// 新建MANIFEST文件
+  /*
+  MANIFEST文件: 是由Version的快照和增量VersionEdit组成
+  record 1:  [Snapshot]
+  comparator: "leveldb.BytewiseComparator"
+  log_number: 0, prev_log_number: 0, next_file: 2, last_sequence: 0
+  （无文件）
+
+  record 2:  [Delta]
+    log_number: 12, next_file: 14, last_sequence: 500
+    AddFile(level=0, number=13, size=2MB, smallest=..., largest=...)
+
+  record 3:  [Delta]
+    log_number: 12, next_file: 15, last_sequence: 1000
+    AddFile(level=0, number=14, size=2MB, ...)
+
+  record 4:  [Delta]
+    next_file: 16, last_sequence: 1000
+    RemoveFile(level=0, number=13)
+    RemoveFile(level=1, number=xxx)
+    AddFile(level=1, number=15, size=5MB, ...)
+    CompactPointer(level=0, key=...)<--这个是执行size_compaction记录的, 不管是size还是seek的conpaction都会体现在记录SST的增减
+  */
   WritableFile* file;
   Status s = env_->NewWritableFile(manifest, &file);
   if (!s.ok()) {
@@ -302,10 +324,19 @@ Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
     return s;
   }
 
+  // 看看这个db是不是全新的?
   if (!env_->FileExists(CurrentFileName(dbname_))) {
     if (options_.create_if_missing) {
       Log(options_.info_log, "Creating DB %s since it was missing.",
           dbname_.c_str());
+          /*
+          如果是全新的, 只用写一条edit, 后续通过这个edit建立一个全新的VersionSet, 以及Version
+          VersionEdit new_db;
+          new_db.SetComparatorName(user_comparator()->Name());
+          new_db.SetLogNumber(0); LogNumber是MANIFEST中最后记录的有效日志文件文件, >=这个值的都是未持久化的
+          new_db.SetNextFile(2); CURRENT是第一个文件
+          new_db.SetLastSequence(0); 序列号0 还没有操作
+          */
       s = NewDB();
       if (!s.ok()) {
         return s;
@@ -321,6 +352,7 @@ Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
     }
   }
 
+  // 根据目前CURRENT指向的MANIFEST新建/恢复一份VersionSet, Version
   s = versions_->Recover(save_manifest);
   if (!s.ok()) {
     return s;
@@ -334,22 +366,30 @@ Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
   // Note that PrevLogNumber() is no longer used, but we pay
   // attention to it in case we are recovering a database
   // produced by an older version of leveldb.
-  const uint64_t min_log = versions_->LogNumber();
+  // 重放比 MANIFEST 记录的 log_number 更新的 WAL 日志，
+  // 把尚未持久化的数据恢复到内存，必要时刷成 Level-0 的 SST 文件。
+  const uint64_t min_log = versions_->LogNumber();// 获得MANIFEST中最后记录的有效日志文件文件
   const uint64_t prev_log = versions_->PrevLogNumber();
   std::vector<std::string> filenames;
+  // 通过GetChildren函数获得数据库目录下所有文件的名字 .ldb MANIFEST CURRENT等
   s = env_->GetChildren(dbname_, &filenames);
   if (!s.ok()) {
     return s;
   }
   std::set<uint64_t> expected;
+  // 当前 MANIFEST 恢复出的文件布局中，理论上应该存在于磁盘上的所有 SST 文件号
   versions_->AddLiveFiles(&expected);
   uint64_t number;
   FileType type;
   std::vector<uint64_t> logs;
+  // 检查理论中存在的文件到底在磁盘中是否完整, 没在磁盘中找到一个, 就从expected中删掉一个, 
+  // 如果有剩余, 说明磁盘文件有损坏(和记录上的不一样), 返回 Status::Corruption，拒绝打开
   for (size_t i = 0; i < filenames.size(); i++) {
+    // 遍历所有文件, 如果和expected中重叠的SST文件, 从expected删掉, 以验证文件完整性
     if (ParseFileName(filenames[i], &number, &type)) {
       expected.erase(number);
       if (type == kLogFile && ((number >= min_log) || (number == prev_log)))
+      // 说明这是一个牛MANIFEST中记录的文件更新的WAL文件, 放进重放队列logs
         logs.push_back(number);
     }
   }
@@ -361,8 +401,11 @@ Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
   }
 
   // Recover in the order in which the logs were generated
+  // 对WAL排序（按文件号从小到大->从新到旧），依次调用 RecoverLogFile。
   std::sort(logs.begin(), logs.end());
   for (size_t i = 0; i < logs.size(); i++) {
+    // 打开指定文件, 逐行读取记录WriteBatch, 插入MemTable中模拟写入过程, 写满了就往L0里面刷
+    // 如果把WAL写完了memtable还有空间, 那可以继续服用这个WAL日志, 减少文件碎片
     s = RecoverLogFile(logs[i], (i == logs.size() - 1), save_manifest, edit,
                        &max_sequence);
     if (!s.ok()) {
@@ -1557,11 +1600,14 @@ DB::~DB() = default;
 Status DB::Open(const Options& options, const std::string& dbname, DB** dbptr) {
   *dbptr = nullptr;
 
+  // 内存中新建了一个DBImple对象, 但是没有在磁盘里面创建VersionSet, MANIFEST CURRENT等文件
   DBImpl* impl = new DBImpl(options, dbname);
   impl->mutex_.Lock();
   VersionEdit edit;
   // Recover handles create_if_missing, error_if_exists
   bool save_manifest = false;
+  // 如果是刚刚new出来的全新db, 就从头建立CURRENT文件 VersionSet都得重新创建
+  // 如果是打开已经有的db, 直接读取CURRENT->MANIFEST文件, 恢复VersionSet就行 
   Status s = impl->Recover(&edit, &save_manifest);
   if (s.ok() && impl->mem_ == nullptr) {
     // Create new log and a corresponding memtable.

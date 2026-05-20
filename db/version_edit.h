@@ -15,17 +15,19 @@ namespace leveldb {
 
 class VersionSet;
 
+// SST文件信息
 struct FileMetaData {
   FileMetaData() : refs(0), allowed_seeks(1 << 30), file_size(0) {}
 
   int refs;
-  int allowed_seeks;  // Seeks allowed until compaction
+  int allowed_seeks;  // 每个SST允许的浪费次数, <=0了就压缩
   uint64_t number;
-  uint64_t file_size;    // File size in bytes
-  InternalKey smallest;  // Smallest internal key served by table
-  InternalKey largest;   // Largest internal key served by table
+  uint64_t file_size;    // 文件大小 byte
+  InternalKey smallest;  // 最小内部key
+  InternalKey largest;   // 最大内部key
 };
 
+// 数据库内每改变一次, 旧记录改动, 比如crud, size_compaction等
 class VersionEdit {
  public:
   VersionEdit() { Clear(); }
@@ -96,8 +98,11 @@ class VersionEdit {
   bool has_next_file_number_;
   bool has_last_sequence_;
 
+  // 每一层经过size_compaction之后的指针, 防止下次又从头开始
   std::vector<std::pair<int, InternalKey>> compact_pointers_;
+  // 删掉的文件
   DeletedFileSet deleted_files_;
+  // 新增文件
   std::vector<std::pair<int, FileMetaData>> new_files_;
 };
 
